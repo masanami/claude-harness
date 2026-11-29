@@ -254,6 +254,10 @@ func TestLLMLaunchAndGate(t *testing.T) {
 	if !strings.Contains(stdin, "Issue を実装し") || !strings.Contains(stdin, `"issue": 42`) || !strings.Contains(stdin, `"granted_usd": 2`) {
 		t.Fatalf("prompt:\n%s", stdin)
 	}
+	// 添付データの harness.limits に run の limits の効いた値が載る（指示文が回数の上限を子へ渡すため）。
+	if !strings.Contains(stdin, "\"limits\": {\n      \"budget_usd\": 5") {
+		t.Fatalf("the brief does not carry the run limits:\n%s", stdin)
+	}
 	if b := u.Budget; !near(b.SpentUSD, 0.4) || b.UnknownCostCount != 0 || !near(*x.CostUSD, 0.4) {
 		t.Fatalf("budget = %+v cost = %v", b, x.CostUSD)
 	}

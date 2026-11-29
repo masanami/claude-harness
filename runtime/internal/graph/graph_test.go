@@ -235,7 +235,7 @@ func TestJSONShape(t *testing.T) {
 			t.Fatalf("workflow.%s = %#v, want []", k, w[k])
 		}
 	}
-	if !reflect.DeepEqual(doc["limits"], []any{map[string]any{"name": "budget_usd", "value": 40.0}, map[string]any{"name": "rework", "value": 3.0}, map[string]any{"name": "self_review", "value": 1.0}, map[string]any{"name": "sync_resolve", "value": 3.0}}) {
+	if !reflect.DeepEqual(doc["limits"], []any{map[string]any{"name": "budget_usd", "value": 40.0}, map[string]any{"name": "rework", "value": 3.0}, map[string]any{"name": "self_review", "value": 1.0}, map[string]any{"name": "self_review_rounds", "value": 3.0}, map[string]any{"name": "sync_resolve", "value": 3.0}}) {
 		t.Fatalf("limits = %v", doc["limits"])
 	}
 	if !reflect.DeepEqual(doc["builtin_gates"], []any{map[string]any{"id": "interrupted", "type": "input", "decider": "any",

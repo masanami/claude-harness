@@ -98,7 +98,7 @@ A は B・C より表現力が小さく、ステップの新設や遷移表の�
 
 | キー | 対象 | 検査 |
 | --- | --- | --- |
-| `limits.<名前>` | 元の定義が持つ `limits` の全項目（`ticket.yaml` では `budget_usd`・`rework`） | 元の定義に在る名前だけ（新しい名前は足せない）。整数の limit は整数、`budget_usd` は正の金額（現行の `budget` 検査） |
+| `limits.<名前>` | 元の定義が持つ `limits` の全項目（`ticket.yaml` では `budget_usd`・`rework`・`self_review`・`self_review_rounds`・`sync_resolve`） | 元の定義に在る名前だけ（新しい名前は足せない）。整数の limit は整数、`budget_usd` は正の金額（現行の `budget` 検査） |
 | `steps.<id>.budget_usd` | `kind: llm` のステップ | 正の金額 |
 | `steps.<id>.timeout` | `kind: llm`・`kind: command` のステップ（元の定義で `timeout` を持てる種類） | 正の時間（元の定義と同じ書式） |
 
