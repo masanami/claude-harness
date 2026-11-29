@@ -10,6 +10,10 @@
 
 ## [Unreleased]
 
+---
+
+## 5.4.0（harness CLI: `runtime/v5.4.0`）
+
 ### 変更
 
 - **`/self-review` の修正の反復の上限を、引数 `--max-rounds <N>` で変えられるようにした（Issue #427）。** 今までは「最大 3 周」がスキルの文に固定で、`harness` の上書きが届かなかった。`ticket` のワークフローの `limits` に `self_review_rounds`（既定 3）を足し、`implement`・`fix`・`respond` の段が添付データの `harness.limits.self_review_rounds` を `/self-review` へ `--max-rounds` で渡す（`feature-implementer` もそのまま渡す）。0 なら修正をせず、初回のレビューと懐疑的検証の結果を報告する。添付データの `harness` に、run の `limits` の効いた値（`limits`）を足した。**利用者が取る操作**: 何もしなくてよい（既定は今までどおり 3 周）。周の数を変えるには、リポジトリの `.claude-harness/overrides/ticket.yaml` に `limits: { self_review_rounds: 1 }` のように書く。
