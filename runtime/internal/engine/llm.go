@@ -367,6 +367,8 @@ type briefContext struct {
 	Trigger  runstate.Trigger `json:"round_trigger"`
 	Session  string           `json:"session"`
 	Budget   briefBudget      `json:"budget"`
+	// Limits は run の limits の効いた値（上書きを重ねた後。run_started の limits と同じ）。指示文が回数の上限を子へ渡すのに使う。
+	Limits map[string]float64 `json:"limits,omitempty"`
 }
 
 type briefBudget struct {
@@ -428,6 +430,7 @@ func (e *Engine) prompt(st *runstate.State, u *runstate.Unit, step *workflow.Ste
 			RunID: st.RunID, Workflow: st.Workflow.ID, Unit: u.Key, Step: step.ID, Attempt: attempt,
 			Round: r.No, Trigger: r.Trigger, Session: session,
 			Budget: briefBudget{LimitUSD: u.Budget.LimitUSD, SpentUSD: u.Budget.SpentUSD, RemainingUSD: u.Budget.LimitUSD - u.Budget.SpentUSD, GrantedUSD: granted},
+			Limits: st.Limits,
 		},
 		Inputs: inputs,
 	}

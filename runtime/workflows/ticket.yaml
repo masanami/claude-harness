@@ -51,6 +51,7 @@ limits:
   budget_usd: 40                    # この unit 全ラウンドの累計上限（仮の値。shadow run で較正する。§12）
   rework: 3                         # Phase 4→8 の差し戻し上限（W2・Q8）
   self_review: 1                    # /self-review を実行しなかった implement を戻す上限（#381）
+  self_review_rounds: 3             # /self-review の「直す → 確かめのレビュー」の反復の上限（Step 4）。implement・fix・respond が /self-review へ --max-rounds で渡す。上書きで変えられる
   sync_resolve: 3                   # 取り込みの衝突を LLM に直させる回数（この unit の累計。sync と land-sync の両方で数える）
 facts:                              # 接続契約の facts に出す値（名前 → $steps.<段>.<欄>）。最後に成功して終わり、その欄を返した段の値になる（#388 の S3-4）
   self_review: [$steps.implement.self_review, $steps.fix.self_review, $steps.respond.self_review]

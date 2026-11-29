@@ -5,6 +5,7 @@
 添付データの `inputs.task_file` が空でなければ、そのファイルを読んで要件の正本にしてください（`gh issue view` で範囲を決めない。`inputs.issue` があっても、それは PR が閉じる対象にすぎない）。空なら、`inputs.issue` の Issue を読んでください。`inputs.critical_design` が従うべきクリティカル設計決定です。エージェント定義（feature-implementer）の手順どおりに実装し、必須ゲート（`/quality-check`）とセルフレビュー（`/self-review`）まで進めてください。
 
 - **コミット・push・PR 作成はしない**（後続のステップ〔commit・publish〕が行う）。ブランチを切り替えない。作業ツリーの外を変更しない。
+- **`/self-review` を呼ぶときは、添付データの `harness.limits.self_review_rounds` があれば、その整数を `--max-rounds <その値>` として引数に渡す**（修正の反復の上限。無ければ引数を付けない）。
 - **`/self-review` は変更の種類に関わらず実行する**（テストだけ・文書だけの変更、変更が小さい場合も省かない）。実行したかどうかと結果を `self_review` で返す。`self_review` が `complete` でない出力は、`outcome` が `pass`・`skip` でも PR へ進まない。
 - **実装の段へ戻されたとき**（添付データの `harness.attempt` が 2 以上で、作業ツリーにこの要件の変更が既にある）は、前の出力の `self_review` が `complete` でなかったために戻されている。実装をやり直さず、作業ツリーの変更に対して `/self-review` を実行してから、すべての値を出力し直す。2 回目も `complete` でなければ、run は PR へ進まずに止まる。
 - **要件の正本（文面のファイル・Issue の本文）が求めた確認**（例: 処理を外すとテストが落ちること）は実行し、結果を `summary` に書く。できなかった確認は、理由とともに `unverified` に書く。

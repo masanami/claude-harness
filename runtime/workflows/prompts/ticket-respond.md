@@ -21,6 +21,7 @@
 - **`needs_human` を返すとき（人の判断待ち）は、`/self-review` の指摘を直すコミットを足さない**（判断が出る前に中身を動かさない）。
 - **この段で中身を変えず、`inputs.note` も自己レビューの実行を求めていなければ、`/self-review` を実行しない**。
 - **`inputs.note` が「自己レビューの実行」だけを求めていて、実行した結果、直すものが無かったときは、`no_change` を返してよい**（下の「この段でコミットを足したら `pushed`」と、上の「`inputs.note` が空でなければ `no_change` にしない」の例外）。直すものがあれば、直して `pushed`。
+- **`/self-review` を呼ぶときは、添付データの `harness.limits.self_review_rounds` があれば、その整数を `--max-rounds <その値>` として引数に渡す**（修正の反復の上限。無ければ引数を付けない）。
 - **`self_review` は `outcome` に関わらず毎回返す**（`no_change`・`needs_human` でも返す）。この段で `/self-review` を実行して報告が `self_review: complete` なら `complete`、`self_review: incomplete` か `self_review:` 行が無ければ `incomplete`。**この段で `/self-review` を実行していなければ `not_run`**（中身を変えていないときも。実行できなかったときも）。前の段の値は引き継がれない（`not_run` を返すと、契約の `facts.self_review` も `not_run` になる）。
 
 ## 返す値
