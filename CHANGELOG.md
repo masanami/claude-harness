@@ -10,6 +10,10 @@
 
 ## [Unreleased]
 
+### 修正
+
+- **`worktree-setup` が、main だけを取る形のクローン（`git clone --single-branch` 等で、取得の設定 `remote.origin.fetch` が main だけ）でも、リモートにだけ在る base（統合ブランチなど）や既存ブランチから作業ツリーを作れるようにした（Issue #430）。** 今までは素の `git fetch origin <ブランチ>` で取っていたため、取得の設定がそのブランチを含まないと追跡 ref（`origin/<ブランチ>`）ができず、`git worktree add` が失敗していた。これからは取り込み先を明示した `git fetch origin +refs/heads/<b>:refs/remotes/origin/<b>` で取る。クローンの取得の設定は変えない。**利用者が取る操作**: 何もしなくてよい。回避のためにクローンの取得の設定へ足した refspec（`integration/*` 等）は、外しても動く。
+
 ---
 
 ## 5.4.0（harness CLI: `runtime/v5.4.0`）

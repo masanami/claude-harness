@@ -317,6 +317,103 @@ echo "=== main(): 実際のgit worktree操作(一時リポジトリ) ==="
 }
 
 echo ""
+echo "=== main(): main だけを取る形のクローン（fetch の refspec が main だけ。Issue #430） ==="
+{
+  SB_ROOT="$(mktemp -d)"
+  sb_cleanup() { rm -rf "$SB_ROOT"; }
+  trap sb_cleanup EXIT
+
+  SB_ORIGIN="${SB_ROOT}/origin.git"
+  SB_SEED="${SB_ROOT}/seed"
+  SB_REPO="${SB_ROOT}/repo"
+  SB_WT_ROOT="${SB_ROOT}/worktrees"
+
+  git init -q --bare "$SB_ORIGIN"
+  git clone -q "$SB_ORIGIN" "$SB_SEED" 2>/dev/null
+  (
+    cd "$SB_SEED" || exit 1
+    git config user.email "test@example.com"
+    git config user.name "Test User"
+    echo "hello" >README.md
+    git add README.md
+    git commit -q -m "initial commit"
+    git branch -M main
+    git push -q -u origin main
+  )
+  git clone -q --single-branch --branch main "$SB_ORIGIN" "$SB_REPO"
+  (
+    cd "$SB_REPO" || exit 1
+    git config user.email "test@example.com"
+    git config user.name "Test User"
+  )
+  assert_eq "前提: クローンの fetch の refspec は main だけ" "+refs/heads/main:refs/remotes/origin/main" "$(git -C "$SB_REPO" config --get-all remote.origin.fetch)"
+
+  # クローンの後に、リモートにだけ統合ブランチ（main より 1 つ進んだもの）と作業ブランチを作る
+  (
+    cd "$SB_SEED" || exit 1
+    git checkout -q -b integration/tom-c-6
+    echo "integ" >integ.txt
+    git add integ.txt
+    git commit -q -m "integration commit"
+    git push -q origin integration/tom-c-6
+    git checkout -q -b feature/task-15-remote-only
+    echo "work" >work.txt
+    git add work.txt
+    git commit -q -m "work commit"
+    git push -q origin feature/task-15-remote-only
+  )
+  integ_sha="$(git -C "$SB_SEED" rev-parse integration/tom-c-6)"
+  work_sha="$(git -C "$SB_SEED" rev-parse feature/task-15-remote-only)"
+  assert_eq "前提: 統合ブランチはクローンの手元に無い" "false" "$(git -C "$SB_REPO" rev-parse --verify --quiet refs/remotes/origin/integration/tom-c-6 >/dev/null && echo true || echo false)"
+
+  # --- リモートにだけ在る base から新しいブランチの作業ツリーを作れる ---
+  sb_out="$(cd "$SB_REPO" && main task-14 "feature/task-14-light" "integration/tom-c-6" "$SB_WT_ROOT")"
+  sb_exit=$?
+  assert_eq "リモートにだけ在るbase: exit 0" "0" "$sb_exit"
+  assert_eq "リモートにだけ在るbase: created=true" "true" "$(jq -r '.created' <<<"$sb_out")"
+  assert_eq "リモートにだけ在るbase: branch_existed=false" "false" "$(jq -r '.branch_existed' <<<"$sb_out")"
+  assert_eq "リモートにだけ在るbase: 作業ブランチがcheckoutされている" "feature/task-14-light" "$(git -C "${SB_WT_ROOT}/task-14" branch --show-current 2>/dev/null)"
+  assert_eq "リモートにだけ在るbase: HEAD は統合ブランチの先頭" "$integ_sha" "$(git -C "${SB_WT_ROOT}/task-14" rev-parse HEAD 2>/dev/null)"
+  assert_eq "リモートにだけ在るbase: 追跡refが作られる" "$integ_sha" "$(git -C "$SB_REPO" rev-parse --verify --quiet refs/remotes/origin/integration/tom-c-6)"
+  assert_eq "リモートにだけ在るbase: クローンの fetch の refspec は変えない" "+refs/heads/main:refs/remotes/origin/main" "$(git -C "$SB_REPO" config --get-all remote.origin.fetch)"
+
+  # --- base がリモートで進んだら、次の呼び出しで新しい先頭から作る（追跡refの更新） ---
+  (
+    cd "$SB_SEED" || exit 1
+    git checkout -q integration/tom-c-6
+    echo "integ2" >integ2.txt
+    git add integ2.txt
+    git commit -q -m "integration commit 2"
+    git push -q origin integration/tom-c-6
+  )
+  integ_sha2="$(git -C "$SB_SEED" rev-parse integration/tom-c-6)"
+  sb_out_adv="$(cd "$SB_REPO" && main task-16 "feature/task-16-light" "integration/tom-c-6" "$SB_WT_ROOT")"
+  assert_eq "進んだbase: created=true" "true" "$(jq -r '.created' <<<"$sb_out_adv")"
+  assert_eq "進んだbase: HEAD は統合ブランチの新しい先頭" "$integ_sha2" "$(git -C "${SB_WT_ROOT}/task-16" rev-parse HEAD 2>/dev/null)"
+
+  # --- リモートにだけ在る作業ブランチから作業ツリーを作れる ---
+  sb_out_br="$(cd "$SB_REPO" && main task-15 "feature/task-15-remote-only" "integration/tom-c-6" "$SB_WT_ROOT")"
+  sb_br_exit=$?
+  assert_eq "リモートにだけ在る作業ブランチ: exit 0" "0" "$sb_br_exit"
+  assert_eq "リモートにだけ在る作業ブランチ: branch_existed=true" "true" "$(jq -r '.branch_existed' <<<"$sb_out_br")"
+  assert_eq "リモートにだけ在る作業ブランチ: 想定ブランチがcheckoutされる" "feature/task-15-remote-only" "$(git -C "${SB_WT_ROOT}/task-15" branch --show-current 2>/dev/null)"
+  assert_eq "リモートにだけ在る作業ブランチ: HEAD はリモートのブランチの先頭" "$work_sha" "$(git -C "${SB_WT_ROOT}/task-15" rev-parse HEAD 2>/dev/null)"
+
+  # --- --detach も、リモートにだけ在る base とブランチで作れる ---
+  sb_out_det="$(cd "$SB_REPO" && main --detach pr-20 "feature/task-15-remote-only" "integration/tom-c-6" "$SB_WT_ROOT")"
+  assert_eq "--detach(リモートにだけ在るbase): created=true" "true" "$(jq -r '.created' <<<"$sb_out_det")"
+  assert_eq "--detach(リモートにだけ在るbase): HEAD はリモートのブランチの先頭" "$work_sha" "$(git -C "${SB_WT_ROOT}/pr-20" rev-parse HEAD 2>/dev/null)"
+
+  # --- main から作る既存の動きは変えない ---
+  sb_out_main="$(cd "$SB_REPO" && main task-17 "feature/task-17-from-main" main "$SB_WT_ROOT")"
+  assert_eq "mainのbase: created=true" "true" "$(jq -r '.created' <<<"$sb_out_main")"
+  assert_eq "mainのbase: HEAD は main の先頭" "$(git -C "$SB_SEED" rev-parse main)" "$(git -C "${SB_WT_ROOT}/task-17" rev-parse HEAD 2>/dev/null)"
+
+  sb_cleanup
+  trap - EXIT
+}
+
+echo ""
 echo "=== summary ==="
 echo "pass: ${PASS_COUNT}, fail: ${FAIL_COUNT}"
 

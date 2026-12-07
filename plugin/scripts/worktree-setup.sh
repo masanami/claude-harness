@@ -183,14 +183,23 @@ verify_base_remote() {
   remote_head_exists "$base"
 }
 
+# origin の refs/heads/<branch> を、取り込み先（refs/remotes/origin/<branch>）を明示して fetch する。
+# 素の `git fetch origin <branch>` は、クローンの取得の設定（remote.origin.fetch）がそのブランチを含まない
+# とき（`git clone --single-branch` 等の main だけを取る形のクローン）に FETCH_HEAD しか更新せず、後の
+# `origin/<branch>` が存在しない ref を指して git worktree add が失敗する（Issue #430）。取り込み先を明示すれば
+# 取得の設定に関わらず追跡 ref ができる。`+` を付けて、リモートで書き換えられたブランチにも追従する
+# （取得の設定の既定 `+refs/heads/*:refs/remotes/origin/*` と同じ）。クローンの取得の設定は変えない。
+fetch_remote_head() {
+  local branch="$1"
+  git fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" >/dev/null 2>&1
+}
+
 fetch_base() {
-  local base="$1"
-  git fetch origin "$base" >/dev/null 2>&1
+  fetch_remote_head "$1"
 }
 
 fetch_branch() {
-  local branch="$1"
-  git fetch origin "$branch" >/dev/null 2>&1
+  fetch_remote_head "$1"
 }
 
 local_branch_exists() {
@@ -266,7 +275,7 @@ detach_worktree() {
     echo "Error: branch '${branch}' does not exist on remote 'origin'" >&2
     exit 1
   fi
-  if ! git fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" >/dev/null 2>&1; then
+  if ! fetch_branch "$branch"; then
     echo "Error: git fetch origin '${branch}' failed" >&2
     exit 1
   fi
@@ -414,7 +423,10 @@ main() {
     fi
   elif remote_branch_exists "$branch"; then
     branch_existed="true"
-    fetch_branch "$branch" || true
+    if ! fetch_branch "$branch"; then
+      echo "Error: git fetch origin '${branch}' failed" >&2
+      exit 1
+    fi
     if ! create_worktree_existing_remote_branch "$worktree_path" "$branch"; then
       echo "Error: git worktree add failed for existing remote branch '${branch}'" >&2
       exit 1
