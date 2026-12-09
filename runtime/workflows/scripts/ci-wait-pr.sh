@@ -12,6 +12,8 @@
 # （ポーリングも、チェック 0 件を約 2 分待つ none の確定〔#341〕もしない）、PR の存在だけを確かめて ci: skipped を出す（none とは
 # 別の値。run の記録で見分ける）。宣言が無い・per-push・壊れた宣言（ci-trigger.sh が警告を出して per-push を返す）・読み手が
 # 失敗したときは、今までどおり ci-wait.sh を同じ引数で呼ぶ。CI を飛ばすのは after-merge と正しく読めたときだけ。
+# 宛先に宣言が無いときは利用者の home の宣言を読み（#433）、home の宣言が run の始めから変わっていた（ci-trigger.sh の exit 3）
+# ときは、per-push に倒さずに非 0 で終わる（step_error）。
 # ci-wait.sh・ci-trigger.sh の置き場は runtime が HARNESS_SCRIPTS_DIR で渡す。
 
 set -u
@@ -47,12 +49,20 @@ fi
 trigger="per-push"
 if [ -n "$base" ]; then
   reader="${HARNESS_SCRIPTS_DIR}/ci-trigger.sh"
+  reader_rc=0
   if [ ! -f "$reader" ]; then
     echo "Warning: ci-trigger.sh not found in HARNESS_SCRIPTS_DIR; waiting for CI as per-push" >&2
-  elif ! decl_out="$(bash "$reader" --base "$base")"; then
-    echo "Warning: ci-trigger.sh failed; waiting for CI as per-push" >&2
   else
-    trigger="$(jq -r '.trigger // "per-push"' <<<"$decl_out" 2>/dev/null || echo per-push)"
+    decl_out="$(bash "$reader" --base "$base")" || reader_rc=$?
+    if [ "$reader_rc" -eq 3 ]; then
+      # home の宣言（#433）が run の始めから変わった。per-push に倒して続けず、止める（fail-closed）。
+      echo "Error: the CI declaration in the home changed during the run (ci-trigger.sh exit 3); stopping" >&2
+      exit 1
+    elif [ "$reader_rc" -ne 0 ]; then
+      echo "Warning: ci-trigger.sh failed; waiting for CI as per-push" >&2
+    else
+      trigger="$(jq -r '.trigger // "per-push"' <<<"$decl_out" 2>/dev/null || echo per-push)"
+    fi
   fi
 fi
 if [ "$trigger" = "after-merge" ]; then

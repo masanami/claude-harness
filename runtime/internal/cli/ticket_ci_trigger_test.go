@@ -242,6 +242,11 @@ func TestCIWaitPRReadsTheTriggerDeclaration(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(scripts, "ci-trigger.sh"), src, 0o755); err != nil {
 				t.Fatal(err)
 			}
+			lib, err := os.ReadFile(abs(t, repoScripts+"/lib/declarations.sh")) // ci-trigger.sh が読む（#433）
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(scripts, "lib", "declarations.sh"), string(lib))
 			ghDir, bin := t.TempDir(), t.TempDir()
 			if err := os.Symlink(abs(t, testScripts+"/fake-gh.sh"), filepath.Join(bin, "gh")); err != nil {
 				t.Fatal(err)

@@ -672,6 +672,16 @@ func TestLandChecks(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "ci-trigger.sh"), script, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		lib, err := os.ReadFile(filepath.Join("..", "..", "..", "plugin", "scripts", "lib", "declarations.sh")) // ci-trigger.sh が読む（#433）
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "lib"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "lib", "declarations.sh"), lib, 0o644); err != nil {
+			t.Fatal(err)
+		}
 		e.ScriptsDir = dir
 		st = mustResolve(t, e, Resolution{Input: "land", HasInput: true, ApprovedRef: head})
 		if st.Reason != "landed" || strings.Contains(p.ghCalls(), "pr\tchecks") {

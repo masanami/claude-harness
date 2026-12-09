@@ -4,7 +4,9 @@
 # ticket ワークフローの quality（#326）。push するコミットに対して品質ゲートを機械で回し、結果をコミットの SHA と一緒に返す。
 #   1. 作業ツリーに未コミットの変更が無いことを確かめ、HEAD を控える（検査したものとコミットを一致させる）
 #   2. 宣言 .claude-harness/quality-gate.json を PR の宛先（origin/<base>）から読む。作業ツリーからは読まない
-#      （実装した子が同じ PR の中で宣言を書き換えてゲートを弱められないようにするため。宣言を足す PR 自身では効かない）
+#      （実装した子が同じ PR の中で宣言を書き換えてゲートを弱められないようにするため。宣言を足す PR 自身では効かない）。
+#      宛先に無いときだけ、利用者の home の ~/.claude-harness/repos/<owner>/<repo>/quality-gate.json を読む（#433。
+#      読み方・置き場・守り方は plugin/scripts/lib/declarations.sh。run の始めに控えた sha256 と違えば止まる）
 #   3. 宣言の lint・typecheck・test を plugin/scripts/quality-check-runner.sh に --auto-fix なしで渡す（コミットの後に作業ツリーを変えない）
 #   4. 実行の後も HEAD と作業ツリーが変わっていないことを確かめる
 #
@@ -15,7 +17,8 @@
 #   fail: ゲートが落ちた。failure_excerpt に、落ちたゲートの出力の末尾（4000 バイトまで）を載せる（fix へ渡す）
 #   undeclared: 宣言が無い・JSON として読めない・知らないキーや文字列でない値がある・ゲートが 1 つも走らない（runner の exit 3）・
 #               コマンドの形が拒否された（runner の exit 4）。message に直し方を載せる
-# 実行のエラー（未コミットの変更・base を取得できない・runner が JSON を返さない・実行中に HEAD や作業ツリーが変わった）は
+# 実行のエラー（未コミットの変更・base を取得できない・runner が JSON を返さない・実行中に HEAD や作業ツリーが変わった・
+# home の宣言が run の始めから変わった）は
 # stderr に理由を出して非 0 で終わる（runtime は step_error にする。fail-closed）。
 # runner の置き場は runtime が HARNESS_SCRIPTS_DIR で渡す。git は PATH のものを使う。
 
@@ -46,15 +49,13 @@ if [ -z "${HARNESS_SCRIPTS_DIR:-}" ] || [ ! -f "$runner" ]; then
   echo "Error: quality-check-runner.sh not found (HARNESS_SCRIPTS_DIR='${HARNESS_SCRIPTS_DIR:-}')" >&2
   exit 1
 fi
-
-# sha256 は stdin の sha256（macOS は shasum、Linux は sha256sum）。
-sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | cut -d' ' -f1
-  else
-    shasum -a 256 | cut -d' ' -f1
-  fi
-}
+declarations="${HARNESS_SCRIPTS_DIR}/lib/declarations.sh"
+if [ ! -f "$declarations" ]; then
+  echo "Error: lib/declarations.sh not found (HARNESS_SCRIPTS_DIR='${HARNESS_SCRIPTS_DIR}')" >&2
+  exit 1
+fi
+# shellcheck source=../../../plugin/scripts/lib/declarations.sh
+source "$declarations"
 
 # failed_output は runner の stderr から、落ちたゲート（gates.<名前>.status が fail）の区間だけを取り出す。runner はゲートごとに
 # `--- <名前>: <コマンド> ---` から `--- <名前> exit: <N> ---` までに出力を書き、1 つが落ちても残りのゲートを実行するので、
@@ -96,32 +97,44 @@ if ! git fetch -q origin "+refs/heads/${base}:${ref}" >&2; then
 fi
 base_commit="$(git rev-parse --verify -q "${ref}^{commit}")" || { echo "Error: ${ref} is not a commit" >&2; exit 1; }
 
+# 宣言は宛先 → home の順に読む（lib/declarations.sh）。読めない・home の宣言が run の始めから変わったときは止まる（fail-closed）。
+decl_read quality-gate.json "$base_commit" || exit 1
+decl="$DECL_CONTENT"
+decl_sha="$DECL_SHA256"
+decl_source="$DECL_SOURCE"
+# 記録の path は、宛先から読んだ（・どちらにも無い）ときはリポジトリの中のパス、home から読んだときは絶対パス。
+where="origin/${base}（${base_commit}）の ${decl_path}"
+if [ "$decl_source" = "home" ]; then
+  decl_record_path="$DECL_HOME_PATH"
+  where="home の ${DECL_HOME_PATH}（origin/${base}〔${base_commit}〕に宣言が無いため）"
+else
+  decl_record_path="$decl_path"
+fi
+
 emit() {
   # emit <result> <decl_sha256> <gates JSON または null> <failure_excerpt> <message>
-  jq -n --arg result "$1" --arg sha "$head" --arg base "$base" \
-    --arg path "$decl_path" --arg ref "origin/${base}" --arg commit "$base_commit" --arg dsha "$2" \
+  jq -n --arg result "$1" --arg sha "$head" --arg base "$base" --arg source "$decl_source" \
+    --arg path "$decl_record_path" --arg ref "origin/${base}" --arg commit "$base_commit" --arg dsha "$2" \
     --argjson gates "$3" --arg excerpt "$4" --arg message "$5" \
     '{result: $result, commit_sha: $sha, base: $base,
-      declaration: {path: $path, ref: $ref, commit: $commit, sha256: $dsha},
+      declaration: {source: $source, path: $path, ref: $ref, commit: $commit, sha256: $dsha},
       gates: $gates, failure_excerpt: $excerpt, message: $message}'
 }
 
-how_to="宣言を置く（例: {\"test\": \"make check\"}。値はシェルを介さずに実行され、plugin/scripts/config/command-allowlist.txt に載った実行系だけが通る）か、pre-commit 等で同じゲートが既に回るなら、ワークフローの上書き（.claude-harness/overrides/ticket.yaml）で quality を省く（docs/harness-runtime-overrides.md §5.2）。宣言は PR の宛先から読むので、宣言を足すコミットを先に ${base} へ入れてから再実行する"
-
-if ! git cat-file -e "${base_commit}:${decl_path}" 2>/dev/null; then
-  emit undeclared "" null "" "品質ゲートのコマンドの宣言 ${decl_path} が PR の宛先 origin/${base}（${base_commit}）に無い。${how_to}"
-  exit 0
+if [ -n "$DECL_HOME_PATH" ]; then
+  home_hint="利用者の home（${DECL_HOME_PATH}）"
+else
+  home_hint='利用者の home（~/.claude-harness/repos/<owner>/<repo>/quality-gate.json。origin の URL から <owner>/<repo> を求められないリポジトリでは読まない）'
 fi
-decl="$(git cat-file blob "${base_commit}:${decl_path}")" || { echo "Error: cannot read ${decl_path} at ${base_commit}" >&2; exit 1; }
-decl_sha="$(git cat-file blob "${base_commit}:${decl_path}" | sha256)"
-if ! [[ "$decl_sha" =~ ^[0-9a-f]{64}$ ]]; then
-  # sha256 の道具が無い・失敗した。宣言の版を記録できないまま pass を残さない。
-  echo "Error: cannot compute the sha256 of ${decl_path} (got '${decl_sha}'; sha256sum or shasum is required)" >&2
-  exit 1
+how_to="宣言を置く（例: {\"test\": \"make check\"}。値はシェルを介さずに実行され、plugin/scripts/config/command-allowlist.txt に載った実行系だけが通る）か、pre-commit 等で同じゲートが既に回るなら、ワークフローの上書き（.claude-harness/overrides/ticket.yaml）で quality を省く（docs/harness-runtime-overrides.md §5.2）。宣言は PR の宛先から読むので、宣言を足すコミットを先に ${base} へ入れてから再実行する。リポジトリにコミットしたくなければ、${home_hint}に置いて新しい run を始める（宛先に宣言が無いときだけ読む）"
+
+if [ "$decl_source" = "none" ]; then
+  emit undeclared "" null "" "品質ゲートのコマンドの宣言 ${decl_path} が PR の宛先 origin/${base}（${base_commit}）にも、${home_hint}にも無い。${how_to}"
+  exit 0
 fi
 # JSON の値がちょうど 1 つで、それがオブジェクトであること（複数の値を並べた宣言は、どれを読んだかが曖昧になるので拒否する）。
 if ! jq -s -e 'length == 1 and (.[0] | type == "object" and ((keys - ["lint", "typecheck", "test"]) | length == 0) and all(.[]; type == "string"))' <<<"$decl" >/dev/null 2>&1; then
-  emit undeclared "$decl_sha" null "" "origin/${base}（${base_commit}）の ${decl_path} が宣言の形になっていない（JSON のオブジェクト 1 つで、キーは lint・typecheck・test、値は文字列だけ）。${how_to}"
+  emit undeclared "$decl_sha" null "" "${where} が宣言の形になっていない（JSON のオブジェクト 1 つで、キーは lint・typecheck・test、値は文字列だけ）。${how_to}"
   exit 0
 fi
 
@@ -166,10 +179,10 @@ case "$rc" in
     emit fail "$decl_sha" "$gates" "$(failed_output "$gates" "$errf" | tail -c "$excerpt_bytes")" ""
     ;;
   3)
-    emit undeclared "$decl_sha" "$gates" "" "origin/${base}（${base_commit}）の ${decl_path} に、実行するゲート（lint・typecheck・test）が 1 つも無い。何も検査していない状態を通過とは扱わない。${how_to}"
+    emit undeclared "$decl_sha" "$gates" "" "${where} に、実行するゲート（lint・typecheck・test）が 1 つも無い。何も検査していない状態を通過とは扱わない。${how_to}"
     ;;
   4)
-    emit undeclared "$decl_sha" null "" "origin/${base}（${base_commit}）の ${decl_path} のコマンドが拒否された: $(tail -c "$excerpt_bytes" "$errf" | tr '\n' ' ')。${how_to}"
+    emit undeclared "$decl_sha" null "" "${where} のコマンドが拒否された: $(tail -c "$excerpt_bytes" "$errf" | tr '\n' ' ')。${how_to}"
     ;;
   *)
     echo "Error: quality-check-runner.sh failed (exit ${rc})" >&2

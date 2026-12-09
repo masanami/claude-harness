@@ -88,7 +88,8 @@ steps: { implement: { budget_usd: 60, timeout: 3h } }   # llm の budget_usd・t
 - 実行の前に作業ツリーに未コミットの変更が無いことを、実行の後に HEAD と作業ツリーが変わっていないことを確かめる（`--auto-fix` は渡さない）。どちらかが崩れたら結果をコミットのものとして記録せず `step_error` で止まる。
 - `respond` の後も同じ確かめが効くので、`respond` が未コミットの変更を残すと `step_error` で止まる。
 - outcome（`result`）は `pass`（`publish` へ）・`fail`（落ちたゲートの出力の末尾 4000 バイトを `fix` へ渡す。`limits.rework` を E2E・CI の差し戻しと共有し、尽きたら `quality_gate_red`）・`undeclared`（宣言が無い・形が違う・ゲートが 1 つも走らない・コマンドの形が拒否された。`quality_gate_undeclared` で止まり、`message` に「宣言を置くか、上書きで省く」を載せる）。
-- 結果は `status --json` の `units[].outputs.quality` に残る（`result`・`commit_sha`・`base`・`declaration`〔`path`・`ref`・読んだ版の `commit`・`sha256`〕・`gates`〔runner の出力〕・`failure_excerpt`・`message`）。PR 本文には載せない。
+- 宛先に宣言が無いときだけ、利用者の home の宣言を読む（下の「宣言を利用者の home に置く」。#433）。
+- 結果は `status --json` の `units[].outputs.quality` に残る（`result`・`commit_sha`・`base`・`declaration`〔`source`（`base`・`home`・`none`）・`path`（`home` なら絶対パス）・`ref`・探した版の `commit`・`sha256`〕・`gates`〔runner の出力〕・`failure_excerpt`・`message`）。PR 本文には載せない。
 - `commit` は `/commit`（safety net の `/quality-check` を含む）を使わず、git で直接 Conventional Commits の形でコミットする（品質ゲートを二重に回さない）。`.gitignore` に入っていないコミット対象外のファイルが残っていると、コミットせずに `fail: commit` で止まり、`outputs.commit.summary` に「含めてよいか、消してよいか」の問いを載せる。
 - pre-commit 等で同じゲートが既に回るリポジトリは、リポジトリの上書きで `quality` を省ける。`quality` へ入る 3 本を **3 行そろえて** 付け替える（`e2e-route.no`・`e2e.pass` は `publish` へ、`respond.pushed` は `ci` へ）。省いたことは `validate` と `status --json` の `skipped_steps`、`harness graph` の `skipped` に出る。一部の行だけ書くと、付け替えた側の経路（例: `e2e-route.no: publish` だけなら、E2E 不要の run すべて）では `quality` を通らずに進むが、残った経路では通るので `skipped_steps` にも `skipped` にも出ず、`changes` にだけ出る。#339 より前の 2 行のままだと `respond` の push の後に `quality` を通り、宣言が無ければ `quality_gate_undeclared` で止まるので、3 行目を足す。
 
@@ -111,6 +112,7 @@ CI を「PR の push のたびに走らせる」か「既定ブランチへの�
   - `after-merge`: PR では CI が走らず、既定ブランチへのマージの後（既定ブランチへの push）だけ走る。`ticket` の `ci` の段は CI を待たず（ポーリングも、約 2 分の `none` の確定もしない）、PR の存在だけを確かめて `ci: skipped` で `review` へ進む。`skipped` は `none` とは別の値で、`status --json` の `units[].outputs.ci.ci` と round の記録（`ci:skipped`）で見分けられる。
 - ファイルが無い・`trigger` キーが無いときは `per-push`。JSON として読めない・オブジェクト 1 つでない・`trigger` が文字列でない・知らない値（`before-merge` も受け付けず、知らない値として扱う）のときは、警告（stderr の `Warning:` の 1 行）を出して `per-push` として扱う。CI を待たない側（`after-merge`）へは、正しく宣言したときだけ倒す。`trigger` 以外のキーは無視する。
 - 宣言は品質ゲートの宣言と同じく、作業ブランチではなく PR の宛先（`origin/<base>`。読むたびに origin から取り直す。取れなければ警告を出して `per-push`）から読む。同じ PR の中で宣言を書き換えて CI の待ちを飛ばせないようにするためで、宣言を足す PR 自身ではその宣言は効かない（先に宛先へ入れる）。
+- 宛先に宣言が無いときだけ、利用者の home の宣言を読む（下の「宣言を利用者の home に置く」。#433）。
 - 読み手は `plugin/scripts/ci-trigger.sh --base <宛先>` で、`ticket` の `ci` の段（`workflows/scripts/ci-wait-pr.sh` に `base` を渡す）が使う。出力の定義は `plugin/scripts/specs/ci-trigger.md`。
 
 ### `/pr-merge` の動きは宣言で変わらない
@@ -127,6 +129,16 @@ CI を「PR の push のたびに走らせる」か「既定ブランチへの�
 1. CI のワークフロー（例: `.github/workflows/ci.yml`）の起動を、既定ブランチへの push だけにする（例: `on: push: branches: [main]`。手で回したいときは `workflow_dispatch` を足す）。`pull_request` の起動は外す。
 2. 既定ブランチの保護（branch protection・ruleset）の必須チェック（required status checks）を外す。PR に CI が走らないので、残すと必須チェックがそろわず PR がマージできない。
 3. Linux 固有の不具合（手元の品質ゲートを macOS 等で回しているとき）と、他の PR と合わさった状態の不具合は、PR の段では見つからず、マージの後の既定ブランチの CI で見つかる。CI が落ちたら既定ブランチを直す PR を出す運用にする。
+
+## 宣言を利用者の home に置く（Issue #433）
+
+自分以外のリポジトリ（他人のもの・仕事のもの）で、ハーネスのための宣言をリポジトリにコミットせずに使えるようにする。品質ゲートの宣言（`quality-gate.json`）・CI の運用の宣言（`ci.json`）・上げる前のゲートの宣言（`promotion-gate.json`。このリポジトリの同梱の定義は読まない。flywheel の組み込みの `reflect` が読む）の 3 つで、読み方は `plugin/scripts/lib/declarations.sh` の 1 つにそろえている。
+
+- **置き場**: `~/.claude-harness/repos/<owner>/<repo>/<宣言のファイル名>`（例: `~/.claude-harness/repos/acme/widget/quality-gate.json`）。根（`~/.claude-harness/repos`）は環境変数 `HARNESS_HOME_DECLARATIONS_DIR`（絶対パス）で差し替えられる。`<owner>/<repo>` は `origin` の URL（`git config remote.origin.url`。`insteadOf` で書き換える前の値）から求める。`https://github.com/<owner>/<repo>(.git)`・`ssh://git@<host>/<owner>/<repo>.git`・`git@<host>:<owner>/<repo>.git` の形を読み、求められない URL（ローカルのパス等）のリポジトリでは home を見ない。
+- **優先順**: PR の宛先（`origin/<base>`）の `.claude-harness/<名前>` → 宛先に**無いときだけ** home。宛先にあれば宛先だけを使う（今までと同じ動き。home は読まない）。宛先を取得できないときは home も読まない（無いと分からないため）。中身の形・壊れた宣言の扱いは、どこから読んでも同じ。
+- **記録**: `declaration` に `source`（`base`・`home`・`none`〔どちらにも無い〕）を足した。`home` のときは `path` が home のファイルの絶対パス、`sha256` がその中身の sha256。宛先から読んだときの形は今までどおりで、`source` が増えただけ。
+- **守り方**: 実装の子（LLM）が run の途中で home の宣言を書き換えてゲートを弱められないように、run を始めるとき（子が動く前）に、home の 3 つの宣言の在る・無いと sha256 を run ディレクトリの `declarations/home.json` に控える（`bash plugin/scripts/lib/declarations.sh snapshot`）。宣言を読む段は、home を見るたびに控えと照らし、中身が変わった・現れた・消えたら、その宣言を使わずに止まる（`quality` は `step_error`。`ci` は per-push に倒さずに `step_error`）。変えた宣言を使うには新しい run を始める。控えの無い run（この仕組みより前の版で始めた run）は、最初に home を見たときに控える。`HARNESS_RUN_DIR` の無い直接の呼び出し（runtime の外）では照らさない。
+- 守れないこと: run を始める前の書き換えと、run ディレクトリの控えそのものの書き換え（run の記録と同じ扱い）は防がない。宛先の宣言と同じく、宣言が指すコマンドの中身（`Makefile` 等）は PR の版で動く。
 
 ## 版の照合（§7.3）
 
