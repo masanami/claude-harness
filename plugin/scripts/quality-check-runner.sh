@@ -1,6 +1,6 @@
 #!/bin/bash
 # quality-check-runner.sh
-# 使い方: scripts/quality-check-runner.sh [--auto-fix CMD]... [--lint CMD] [--typecheck CMD] [--test CMD]（詳細は下記参照）
+# 使い方: scripts/quality-check-runner.sh [--auto-fix CMD]... [--lint CMD [--lint-dir DIR]] [--typecheck CMD [--typecheck-dir DIR]] [--test CMD [--test-dir DIR]]（詳細は下記参照）
 # 仕様の正本は scripts/specs/quality-check-runner.md を参照。
 
 set -u
@@ -169,6 +169,69 @@ join_by() {
   done
 }
 
+# ゲートを実行するディレクトリ（--<gate>-dir。Issue #436）を検査し、実行に使う絶対パスを決める。
+# 成功時は 0 を返し GATE_DIR_RESOLVED にリンクを解決した絶対パスを入れる。違反時は 1 を返し GATE_DIR_ERROR に理由を入れる。
+# 規則（fail-closed。迷ったら拒否する側）:
+#   - リポジトリのルート（git の最上位）からの相対パスだけ。空・絶対パス・`~` で始まるもの・`..` の成分は拒否する
+#   - 実在するディレクトリで、シンボリックリンクを解決した先がリポジトリのルートの中（ルート自身を含む）にあること
+# dir は cd 相当の実行場所の指定だけで、コマンドの検査（シェルを介さない・一覧に照らす。#223）は変えない。
+# 実行は検査で解決した絶対パスで行う（検査の後にリンクを差し替えられても、検査した場所で動く）。
+resolve_gate_dir() {
+  local dir="$1" top real_top real
+  GATE_DIR_RESOLVED=""
+  GATE_DIR_ERROR=""
+  case "$dir" in
+    "")
+      GATE_DIR_ERROR="the directory is empty"
+      return 1
+      ;;
+    /*)
+      GATE_DIR_ERROR="the directory must be relative to the repository root, not an absolute path"
+      return 1
+      ;;
+    "~"*)
+      GATE_DIR_ERROR="the directory must be relative to the repository root ('~' is not expanded)"
+      return 1
+      ;;
+    ..|../*|*/..|*/../*)
+      GATE_DIR_ERROR="the directory must not contain a '..' component"
+      return 1
+      ;;
+  esac
+  if [[ "$dir" == *[[:cntrl:]]* ]]; then
+    GATE_DIR_ERROR="the directory must not contain control characters"
+    return 1
+  fi
+  top="$(git rev-parse --show-toplevel 2>/dev/null)" || top=""
+  if [ -z "$top" ]; then
+    GATE_DIR_ERROR="not inside a git work tree; the directory is relative to the repository root"
+    return 1
+  fi
+  real_top="$(cd -P -- "$top" 2>/dev/null && pwd -P)" || real_top=""
+  if [ -z "$real_top" ]; then
+    GATE_DIR_ERROR="cannot resolve the repository root '${top}'"
+    return 1
+  fi
+  if [ ! -d "${real_top}/${dir}" ]; then
+    GATE_DIR_ERROR="'${dir}' does not exist or is not a directory under the repository root '${real_top}'"
+    return 1
+  fi
+  real="$(cd -P -- "${real_top}/${dir}" 2>/dev/null && pwd -P)" || real=""
+  if [ -z "$real" ]; then
+    GATE_DIR_ERROR="cannot enter '${dir}' under the repository root '${real_top}'"
+    return 1
+  fi
+  case "$real" in
+    "$real_top" | "$real_top"/*) ;;
+    *)
+      GATE_DIR_ERROR="'${dir}' resolves to '${real}', which is outside the repository root '${real_top}'"
+      return 1
+      ;;
+  esac
+  GATE_DIR_RESOLVED="$real"
+  return 0
+}
+
 # ---------------------------------------------------------------------------
 # 外部コマンド実行（副作用あり）
 # ---------------------------------------------------------------------------
@@ -183,8 +246,11 @@ join_by() {
 # 任意コマンドを実行できた。ここでは argv を直接実行し、実行系は allowlist に限る
 # （検証は main() の引数解析時に済ませてあり、ここへ到達する時点で合格している。
 # 再パースが失敗した場合は実行せず 126 を返す＝ fail-closed）。
+#
+# 第3引数に実行するディレクトリ（resolve_gate_dir で解決した絶対パス）を渡すと、そこへ移ってから実行する（Issue #436）。
+# 省略・空なら呼び出し元の作業ディレクトリで実行する（従来どおり）。
 run_command() {
-  local label="$1" cmd="$2"
+  local label="$1" cmd="$2" dir="${3:-}"
   # 空文字は「指定なし」と同義の no-op（従来の `bash -c ""` と同じく exit 0）。
   if [ -z "$cmd" ]; then
     LAST_OUTPUT=""
@@ -204,7 +270,13 @@ run_command() {
   if [ -n "$CMDSPEC_RESOLVED" ]; then
     echo "--- ${label} resolved: ${CMDSPEC_RESOLVED} ---" >&2
   fi
-  LAST_OUTPUT="$("${CMDSPEC_ARGV[@]}" 2>&1)"
+  if [ -n "$dir" ]; then
+    echo "--- ${label} dir: ${dir} ---" >&2
+    # 移れなければ（検査の後に消えた等）実行せずに非 0 にする（ゲートの失敗として扱い、通過にしない）。
+    LAST_OUTPUT="$(cd -- "$dir" 2>&1 && "${CMDSPEC_ARGV[@]}" 2>&1)"
+  else
+    LAST_OUTPUT="$("${CMDSPEC_ARGV[@]}" 2>&1)"
+  fi
   LAST_EXIT_CODE=$?
   printf '%s\n' "$LAST_OUTPUT" >&2
   echo "--- ${label} exit: ${LAST_EXIT_CODE} ---" >&2
@@ -235,52 +307,52 @@ run_auto_fix() {
 
 # lint ゲートの結果JSONを組み立てる。コマンド未指定なら skip。
 build_lint_gate_json() {
-  local cmd="$1"
+  local cmd="$1" dir="${2:-}" dir_abs="${3:-}"
   if [ -z "$cmd" ]; then
-    jq -n '{status:"skip", errors:null, warnings:null}'
+    jq -n '{status:"skip", errors:null, warnings:null, dir:null}'
     return
   fi
-  run_command "lint" "$cmd"
+  run_command "lint" "$cmd" "$dir_abs"
   local status counts errors warnings
   status="$(gate_status_from_exit "$LAST_EXIT_CODE")"
   counts="$(parse_lint_counts "$LAST_OUTPUT")"
   errors="$(printf '%s' "$counts" | cut -d' ' -f1)"
   warnings="$(printf '%s' "$counts" | cut -d' ' -f2)"
-  jq -n --arg status "$status" --argjson errors "$errors" --argjson warnings "$warnings" \
-    '{status: $status, errors: $errors, warnings: $warnings}'
+  jq -n --arg status "$status" --argjson errors "$errors" --argjson warnings "$warnings" --arg dir "$dir" \
+    '{status: $status, errors: $errors, warnings: $warnings, dir: (if $dir == "" then null else $dir end)}'
 }
 
 # 型チェックゲートの結果JSONを組み立てる。コマンド未指定なら skip。
 build_typecheck_gate_json() {
-  local cmd="$1"
+  local cmd="$1" dir="${2:-}" dir_abs="${3:-}"
   if [ -z "$cmd" ]; then
-    jq -n '{status:"skip", errors:null}'
+    jq -n '{status:"skip", errors:null, dir:null}'
     return
   fi
-  run_command "typecheck" "$cmd"
+  run_command "typecheck" "$cmd" "$dir_abs"
   local status errors
   status="$(gate_status_from_exit "$LAST_EXIT_CODE")"
   errors="$(parse_typecheck_errors "$LAST_OUTPUT")"
-  jq -n --arg status "$status" --argjson errors "$errors" \
-    '{status: $status, errors: $errors}'
+  jq -n --arg status "$status" --argjson errors "$errors" --arg dir "$dir" \
+    '{status: $status, errors: $errors, dir: (if $dir == "" then null else $dir end)}'
 }
 
 # テストゲートの結果JSONを組み立てる。コマンド未指定なら skip。
 build_test_gate_json() {
-  local cmd="$1"
+  local cmd="$1" dir="${2:-}" dir_abs="${3:-}"
   if [ -z "$cmd" ]; then
-    jq -n '{status:"skip", passed:null, failed:null, skipped:null}'
+    jq -n '{status:"skip", passed:null, failed:null, skipped:null, dir:null}'
     return
   fi
-  run_command "test" "$cmd"
+  run_command "test" "$cmd" "$dir_abs"
   local status counts passed failed skipped
   status="$(gate_status_from_exit "$LAST_EXIT_CODE")"
   counts="$(parse_test_counts "$LAST_OUTPUT")"
   passed="$(printf '%s' "$counts" | cut -d' ' -f1)"
   failed="$(printf '%s' "$counts" | cut -d' ' -f2)"
   skipped="$(printf '%s' "$counts" | cut -d' ' -f3)"
-  jq -n --arg status "$status" --argjson passed "$passed" --argjson failed "$failed" --argjson skipped "$skipped" \
-    '{status: $status, passed: $passed, failed: $failed, skipped: $skipped}'
+  jq -n --arg status "$status" --argjson passed "$passed" --argjson failed "$failed" --argjson skipped "$skipped" --arg dir "$dir" \
+    '{status: $status, passed: $passed, failed: $failed, skipped: $skipped, dir: (if $dir == "" then null else $dir end)}'
 }
 
 # ---------------------------------------------------------------------------
@@ -291,12 +363,17 @@ print_usage() {
   local prog
   prog="$(basename "$0")"
   cat >&2 <<EOF
-Usage: ${prog} [--auto-fix CMD]... [--lint CMD] [--typecheck CMD] [--test CMD]
+Usage: ${prog} [--auto-fix CMD]... [--lint CMD [--lint-dir DIR]] [--typecheck CMD [--typecheck-dir DIR]] [--test CMD [--test-dir DIR]]
 
   --auto-fix CMD   自動修正コマンド（0回以上指定可。検出順に実行）
   --lint CMD       リントコマンド（省略時は lint ゲートを skip 扱い。1回のみ指定可）
   --typecheck CMD  型チェックコマンド（省略時は typecheck ゲートを skip 扱い。1回のみ指定可）
   --test CMD       テストコマンド（省略時は test ゲートを skip 扱い。1回のみ指定可）
+  --lint-dir DIR / --typecheck-dir DIR / --test-dir DIR
+                   そのゲートを実行するディレクトリ（Issue #436。各1回のみ指定可。省略時は今の作業ディレクトリ）。
+                   リポジトリのルート（git の最上位）からの相対パスで、'..'・絶対パス・'~' は使えない。
+                   実在し、リンクを解決した先がリポジトリの中にあること。反すれば exit 4。
+                   対応するゲートのコマンドが無い（空・省略）ときは使わない
 
 コマンドは呼び出し側（LLM）がプロジェクト設定（CLAUDE.md / package.json 等）から
 特定した上で渡す。このスクリプトはコマンドの意味を解釈せず、実行してexit codeで
@@ -337,6 +414,43 @@ validate_commands_or_exit() {
   fi
 }
 
+# 実行するディレクトリ（--<gate>-dir）を**実行前に**検証する（Issue #436）。コマンドの拒否と同じく、1つでも違反があれば
+# 何も実行せずに exit 4 する。解決した絶対パスは LINT_DIR_ABS / TYPECHECK_DIR_ABS / TEST_DIR_ABS に入れる。
+# 引数: <label> <cmd> <dir> の3つ組の繰り返し。cmd が空（ゲートを実行しない）なら dir は使わず検査もしない。
+validate_dirs_or_exit() {
+  local label cmd dir rejected="false"
+  LINT_DIR_ABS=""
+  TYPECHECK_DIR_ABS=""
+  TEST_DIR_ABS=""
+  while [ "$#" -gt 0 ]; do
+    label="$1"
+    cmd="$2"
+    dir="$3"
+    shift 3
+    [ -n "$cmd" ] || continue
+    [ "$dir" != "$GATE_DIR_UNSET" ] || continue
+    if ! resolve_gate_dir "$dir"; then
+      echo "Error: rejected ${label} dir: ${dir}" >&2
+      echo "       reason: ${GATE_DIR_ERROR}" >&2
+      echo "       The directory must be relative to the repository root (no '..', no absolute path, no '~')," >&2
+      echo "       must exist, and must stay inside the repository after resolving symbolic links." >&2
+      rejected="true"
+      continue
+    fi
+    case "$label" in
+      --lint) LINT_DIR_ABS="$GATE_DIR_RESOLVED" ;;
+      --typecheck) TYPECHECK_DIR_ABS="$GATE_DIR_RESOLVED" ;;
+      --test) TEST_DIR_ABS="$GATE_DIR_RESOLVED" ;;
+    esac
+  done
+  if [ "$rejected" = "true" ]; then
+    exit 4
+  fi
+}
+
+# --<gate>-dir を指定しなかったことを表す値（空文字の指定〔＝拒否〕と区別するため。NUL は引数に現れない代わりに制御文字を使う）。
+GATE_DIR_UNSET=$'\x01unset'
+
 main() {
   local auto_fix_cmds=()
   local lint_cmd="" typecheck_cmd="" test_cmd=""
@@ -344,6 +458,7 @@ main() {
   # lint_cmd等の非空判定で重複検出すると、1回目に空文字を渡した場合
   # （="" は skip 相当の指定）に2回目を誤って上書き許可してしまうため。
   local lint_seen="false" typecheck_seen="false" test_seen="false"
+  local lint_dir="$GATE_DIR_UNSET" typecheck_dir="$GATE_DIR_UNSET" test_dir="$GATE_DIR_UNSET"
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -401,6 +516,31 @@ main() {
         test_cmd="$2"
         shift 2
         ;;
+      --lint-dir|--typecheck-dir|--test-dir)
+        if [ "$#" -lt 2 ]; then
+          echo "Error: $1 requires a value" >&2
+          print_usage
+          exit 1
+        fi
+        local current
+        case "$1" in
+          --lint-dir) current="$lint_dir" ;;
+          --typecheck-dir) current="$typecheck_dir" ;;
+          --test-dir) current="$test_dir" ;;
+        esac
+        if [ "$current" != "$GATE_DIR_UNSET" ]; then
+          echo "Error: $1 specified more than once" >&2
+          print_usage
+          exit 1
+        fi
+        # 制御文字を含む値は resolve_gate_dir が拒否する（未指定の印と取り違えない）。
+        case "$1" in
+          --lint-dir) lint_dir="$2" ;;
+          --typecheck-dir) typecheck_dir="$2" ;;
+          --test-dir) test_dir="$2" ;;
+        esac
+        shift 2
+        ;;
       -h|--help)
         print_usage
         exit 0
@@ -421,6 +561,11 @@ main() {
   done
   labeled_cmds+=("--lint" "$lint_cmd" "--typecheck" "$typecheck_cmd" "--test" "$test_cmd")
   validate_commands_or_exit "${labeled_cmds[@]}"
+  validate_dirs_or_exit --lint "$lint_cmd" "$lint_dir" --typecheck "$typecheck_cmd" "$typecheck_dir" --test "$test_cmd" "$test_dir"
+  # 記録に残す dir は宣言どおりの相対パス（未指定なら空＝ null）。
+  [ "$lint_dir" != "$GATE_DIR_UNSET" ] || lint_dir=""
+  [ "$typecheck_dir" != "$GATE_DIR_UNSET" ] || typecheck_dir=""
+  [ "$test_dir" != "$GATE_DIR_UNSET" ] || test_dir=""
 
   if ! check_jq; then
     exit 2
@@ -431,9 +576,9 @@ main() {
   run_auto_fix ${auto_fix_cmds[@]+"${auto_fix_cmds[@]}"}
 
   local lint_json typecheck_json test_json
-  lint_json="$(build_lint_gate_json "$lint_cmd")"
-  typecheck_json="$(build_typecheck_gate_json "$typecheck_cmd")"
-  test_json="$(build_test_gate_json "$test_cmd")"
+  lint_json="$(build_lint_gate_json "$lint_cmd" "$lint_dir" "$LINT_DIR_ABS")"
+  typecheck_json="$(build_typecheck_gate_json "$typecheck_cmd" "$typecheck_dir" "$TYPECHECK_DIR_ABS")"
+  test_json="$(build_test_gate_json "$test_cmd" "$test_dir" "$TEST_DIR_ABS")"
 
   local lint_status typecheck_status test_status result
   lint_status="$(jq -r '.status' <<<"$lint_json")"

@@ -12,11 +12,14 @@
 #
 # 宣言の形: {"lint": "<コマンド>", "typecheck": "<コマンド>", "test": "<コマンド>"}（どれも省略可。値は runner と同じ約束:
 # シェルを介さず、plugin/scripts/config/command-allowlist.txt に載った実行系だけ）。このリポジトリでは {"test": "make check"}。
+# ゲートの値は {"cmd": "<コマンド>", "dir": "<ディレクトリ>"} でもよく、最上位の "dir" は全ゲートの既定（ゲートの dir が優先。#436）。
+# dir はリポジトリのルートからの相対パスで、runner が検査する（'..'・絶対パス・'~'・実在しない・リンクで外へ出るものは exit 4）。
+# どちらも無いゲートはルート（"."）で実行し、記録（gates.gates.<名前>.dir）に実行したディレクトリを残す。
 #
 # stdout に JSON を 1 つ出す（schemas/quality-gate.json）。result は pass | fail | undeclared。ゲートが落ちても exit 0。
 #   fail: ゲートが落ちた。failure_excerpt に、落ちたゲートの出力の末尾（4000 バイトまで）を載せる（fix へ渡す）
-#   undeclared: 宣言が無い・JSON として読めない・知らないキーや文字列でない値がある・ゲートが 1 つも走らない（runner の exit 3）・
-#               コマンドの形が拒否された（runner の exit 4）。message に直し方を載せる
+#   undeclared: 宣言が無い・JSON として読めない・知らないキーや形の違う値がある・ゲートが 1 つも走らない（runner の exit 3）・
+#               コマンドの形か実行するディレクトリが拒否された（runner の exit 4）。message に直し方を載せる
 # 実行のエラー（未コミットの変更・base を取得できない・runner が JSON を返さない・実行中に HEAD や作業ツリーが変わった・
 # home の宣言が run の始めから変わった）は
 # stderr に理由を出して非 0 で終わる（runtime は step_error にする。fail-closed）。
@@ -126,23 +129,34 @@ if [ -n "$DECL_HOME_PATH" ]; then
 else
   home_hint='利用者の home（~/.claude-harness/repos/<owner>/<repo>/quality-gate.json。origin の URL から <owner>/<repo> を求められないリポジトリでは読まない）'
 fi
-how_to="宣言を置く（例: {\"test\": \"make check\"}。値はシェルを介さずに実行され、plugin/scripts/config/command-allowlist.txt に載った実行系だけが通る）か、pre-commit 等で同じゲートが既に回るなら、ワークフローの上書き（.claude-harness/overrides/ticket.yaml）で quality を省く（docs/harness-runtime-overrides.md §5.2）。宣言は PR の宛先から読むので、宣言を足すコミットを先に ${base} へ入れてから再実行する。リポジトリにコミットしたくなければ、${home_hint}に置いて新しい run を始める（宛先に宣言が無いときだけ読む）"
+how_to="宣言を置く（例: {\"test\": \"make check\"}。値はシェルを介さずに実行され、plugin/scripts/config/command-allowlist.txt に載った実行系だけが通る。下のディレクトリで実行するなら {\"test\": {\"cmd\": \"npm test\", \"dir\": \"web\"}}。dir はリポジトリのルートからの相対パスで、'..'・絶対パス・'~' は使えない）か、pre-commit 等で同じゲートが既に回るなら、ワークフローの上書き（.claude-harness/overrides/ticket.yaml）で quality を省く（docs/harness-runtime-overrides.md §5.2）。宣言は PR の宛先から読むので、宣言を足すコミットを先に ${base} へ入れてから再実行する。リポジトリにコミットしたくなければ、${home_hint}に置いて新しい run を始める（宛先に宣言が無いときだけ読む）"
 
 if [ "$decl_source" = "none" ]; then
   emit undeclared "" null "" "品質ゲートのコマンドの宣言 ${decl_path} が PR の宛先 origin/${base}（${base_commit}）にも、${home_hint}にも無い。${how_to}"
   exit 0
 fi
 # JSON の値がちょうど 1 つで、それがオブジェクトであること（複数の値を並べた宣言は、どれを読んだかが曖昧になるので拒否する）。
-if ! jq -s -e 'length == 1 and (.[0] | type == "object" and ((keys - ["lint", "typecheck", "test"]) | length == 0) and all(.[]; type == "string"))' <<<"$decl" >/dev/null 2>&1; then
-  emit undeclared "$decl_sha" null "" "${where} が宣言の形になっていない（JSON のオブジェクト 1 つで、キーは lint・typecheck・test、値は文字列だけ）。${how_to}"
+# ゲートの値は文字列か {"cmd": 文字列, "dir": 文字列（省略可）}。最上位の dir は文字列。
+if ! jq -s -e 'length == 1 and (.[0] | type == "object"
+      and ((keys - ["lint", "typecheck", "test", "dir"]) | length == 0)
+      and ((has("dir") | not) or (.dir | type == "string"))
+      and all(to_entries[] | select(.key != "dir") | .value;
+              type == "string"
+              or (type == "object" and ((keys - ["cmd", "dir"]) | length == 0)
+                  and (.cmd | type == "string") and ((has("dir") | not) or (.dir | type == "string")))))' <<<"$decl" >/dev/null 2>&1; then
+  emit undeclared "$decl_sha" null "" "${where} が宣言の形になっていない（JSON のオブジェクト 1 つで、キーは lint・typecheck・test と既定の dir、ゲートの値は文字列か {\"cmd\": 文字列, \"dir\": 文字列}、dir は文字列）。${how_to}"
   exit 0
 fi
 
+# 実行するディレクトリは ゲートの dir → 最上位の dir → ルート（"."）の順。検査は runner が実行の前に行う（違反は exit 4）。
 args=()
 for gate in lint typecheck test; do
-  cmd="$(jq -r --arg g "$gate" '.[$g] // ""' <<<"$decl")"
+  cmd="$(jq -r --arg g "$gate" '.[$g] | if type == "object" then .cmd else (. // "") end' <<<"$decl")"
   if [ -n "$cmd" ]; then
-    args+=("--${gate}" "$cmd")
+    # 末尾の改行も値のうち（$(...) に削らせない。制御文字を含む dir は runner が拒否する）。
+    dir="$(jq -j --arg g "$gate" '(if (.[$g] | type) == "object" then .[$g].dir else null end) // .dir // "."' <<<"$decl"; printf x)"
+    dir="${dir%x}"
+    args+=("--${gate}" "$cmd" "--${gate}-dir" "$dir")
   fi
 done
 
@@ -182,7 +196,7 @@ case "$rc" in
     emit undeclared "$decl_sha" "$gates" "" "${where} に、実行するゲート（lint・typecheck・test）が 1 つも無い。何も検査していない状態を通過とは扱わない。${how_to}"
     ;;
   4)
-    emit undeclared "$decl_sha" null "" "${where} のコマンドが拒否された: $(tail -c "$excerpt_bytes" "$errf" | tr '\n' ' ')。${how_to}"
+    emit undeclared "$decl_sha" null "" "${where} のコマンドか実行するディレクトリが拒否された: $(tail -c "$excerpt_bytes" "$errf" | tr '\n' ' ')。${how_to}"
     ;;
   *)
     echo "Error: quality-check-runner.sh failed (exit ${rc})" >&2
