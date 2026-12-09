@@ -10,6 +10,10 @@
 
 ## [Unreleased]
 
+---
+
+## 5.5.0（harness CLI: `runtime/v5.5.0`）
+
 ### 変更
 
 - **品質ゲート・CI の運用・上げる前のゲートの宣言を、リポジトリに無ければ利用者の home（`~/.claude-harness/repos/<owner>/<repo>/`）から読むようにした（Issue #433）。** 自分以外のリポジトリで、ハーネスのための `.claude-harness/` をコミットせずに使えるようにするため。PR の宛先に宣言があればそちらが勝つ（今までの動きは変えない）。home から読んだときは記録の `declaration` に `source: home`・絶対パス・`sha256` が残り、宛先から読んだときは `source: base` が増えるだけ。run を始めるときに home の宣言の sha256 を run ディレクトリに控え、run の途中で変わったら読む段が止まる。置き場の根は環境変数 `HARNESS_HOME_DECLARATIONS_DIR` で差し替えられる。詳細は `runtime/README.md` の「宣言を利用者の home に置く」。**利用者が取る操作**: 何もしなくてよい（使うときは home に宣言を置く）。
