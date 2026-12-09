@@ -10,6 +10,10 @@
 
 ## [Unreleased]
 
+### 変更
+
+- **品質ゲートの宣言で、ゲートごとに実行するディレクトリを指定できるようにした（Issue #436）。** モノレポや、検査の入口が下のディレクトリ（例: `web/` の npm）にあるリポジトリで、リポジトリを変えずに品質ゲートを回せるようにするため（`cd web && npm test` はシェル構文として拒否される）。`.claude-harness/quality-gate.json`（home の宣言を含む）のゲートの値に `{"cmd": "<コマンド>", "dir": "<ディレクトリ>"}` を、最上位に既定の `"dir"` を書ける（ゲートの `dir` が優先）。`dir` はリポジトリのルートからの相対パスで、`..`・絶対パス・`~`・実在しない・リンクでリポジトリの外へ出るものは `undeclared` で止まる。コマンドの約束（シェルを介さない・一覧に照らす）は変わらない。記録（`status --json` の `outputs.quality.gates`）のゲートごとに `dir` が増える。`quality-check-runner.sh`（`/quality-check`）にも `--lint-dir`・`--typecheck-dir`・`--test-dir` を足した。詳細は `runtime/README.md` の「品質ゲートのステップ」。**利用者が取る操作**: 何もしなくてよい（文字列だけの宣言は今までどおりルートで実行する）。
+
 ---
 
 ## 5.5.0（harness CLI: `runtime/v5.5.0`）

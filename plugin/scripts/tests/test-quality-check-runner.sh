@@ -423,6 +423,67 @@ assert_eq "シェル構文を含むコマンドは exit 4" "4" "$?"
 assert_eq "拒否時は stdout に JSON を出さない" "" "$QCR_REJECT_STDOUT"
 
 # =============================================================================
+echo "=== test: CLI（ゲートを実行するディレクトリ --<gate>-dir。Issue #436） ==="
+# =============================================================================
+# dir はリポジトリのルート（git の最上位）からの相対パス。実行場所を変えるだけで、コマンドの検査（#223）は変わらない。
+# 違反（'..'・絶対パス・'~'・実在しない・リンクで外へ出る・空）は、どのゲートも実行せずに exit 4（stdout に JSON なし）。
+QCR_REPO="$(mktemp -d "${TMPDIR:-/tmp}/qcr-repo.XXXXXX")"
+QCR_OUTSIDE="$(mktemp -d "${TMPDIR:-/tmp}/qcr-outside.XXXXXX")"
+qcr_fixture_cleanup() {
+  rm -rf "$FIXTURE_BIN" "$QCR_REPO" "$QCR_OUTSIDE"
+}
+git -C "$QCR_REPO" init -q
+mkdir -p "$QCR_REPO/web" "$QCR_REPO/sub"
+ln -s web "$QCR_REPO/inside-link"
+ln -s "$QCR_OUTSIDE" "$QCR_REPO/outside-link"
+QCR_REPO_REAL="$(cd -P "$QCR_REPO" && pwd -P)"
+# 実行された作業ディレクトリを書き出すスタブ（allowlist に載った名前で）。
+{
+  printf '#!/bin/bash\n'
+  printf 'pwd -P > "%s/ran-in"\n' "$QCR_OUTSIDE"
+  printf 'echo "Tests: 0 failed, 1 passed, 0 skipped, 1 total"\n'
+} >"${FIXTURE_BIN}/vitest"
+chmod +x "${FIXTURE_BIN}/vitest"
+
+OUT_DIR="$(cd "$QCR_REPO/sub" && "$TARGET_SCRIPT" --test "vitest" --test-dir "web" 2>/dev/null)"
+assert_eq "--test-dir web は exit 0" "0" "$?"
+assert_eq "--test-dir web はルートの web で実行される（作業ディレクトリが下にあってもルートからの相対）" \
+  "${QCR_REPO_REAL}/web" "$(cat "$QCR_OUTSIDE/ran-in")"
+assert_eq "記録の gates.test.dir に指定したディレクトリが残る" "web" "$(jq -r '.gates.test.dir' <<<"$OUT_DIR")"
+assert_eq "dir を指定しないゲートの dir は null" "null" "$(jq -r '.gates.lint.dir' <<<"$OUT_DIR")"
+
+rm -f "$QCR_OUTSIDE/ran-in"
+OUT_DIR="$(cd "$QCR_REPO" && "$TARGET_SCRIPT" --test "vitest" --test-dir "inside-link" 2>/dev/null)"
+assert_eq "リポジトリの中を指すリンクは通り、解決した先で実行される" "${QCR_REPO_REAL}/web" "$(cat "$QCR_OUTSIDE/ran-in")"
+
+rm -f "$QCR_OUTSIDE/ran-in"
+OUT_DIR="$(cd "$QCR_REPO/sub" && "$TARGET_SCRIPT" --test "vitest" 2>/dev/null)"
+assert_eq "--test-dir を省くと今の作業ディレクトリで実行される（従来どおり）" "${QCR_REPO_REAL}/sub" "$(cat "$QCR_OUTSIDE/ran-in")"
+assert_eq "--test-dir を省くと gates.test.dir は null" "null" "$(jq -r '.gates.test.dir' <<<"$OUT_DIR")"
+
+for qcr_bad in "../web" "web/../web" ".." "$QCR_REPO/web" "~" "~/web" "nope" "outside-link" ""; do
+  rm -f "$QCR_OUTSIDE/ran-in"
+  qcr_stdout="$(cd "$QCR_REPO" && "$TARGET_SCRIPT" --lint "vitest" --test "vitest" --test-dir "$qcr_bad" 2>"$QCR_OUTSIDE/err")"
+  assert_eq "拒否される dir '${qcr_bad}' は exit 4" "4" "$?"
+  assert_eq "拒否される dir '${qcr_bad}' では stdout に JSON を出さない" "" "$qcr_stdout"
+  assert_eq "拒否される dir '${qcr_bad}' では、どのゲートも実行しない" "no" "$([ -f "$QCR_OUTSIDE/ran-in" ] && echo yes || echo no)"
+  assert_contains "拒否される dir '${qcr_bad}' は理由を stderr に出す" "$(cat "$QCR_OUTSIDE/err")" "rejected --test dir"
+done
+
+qcr_stdout="$(cd "$QCR_OUTSIDE" && "$TARGET_SCRIPT" --test "vitest" --test-dir "." 2>"$QCR_OUTSIDE/err")"
+assert_eq "git の作業ツリーの外で dir を指定すると exit 4" "4" "$?"
+assert_contains "git の作業ツリーの外では理由を出す" "$(cat "$QCR_OUTSIDE/err")" "not inside a git work tree"
+
+(cd "$QCR_REPO" && "$TARGET_SCRIPT" --test "vitest" --test-dir web --test-dir web >/dev/null 2>&1)
+assert_eq "--test-dir を2回指定した場合は exit 1" "1" "$?"
+(cd "$QCR_REPO" && "$TARGET_SCRIPT" --test "vitest" --test-dir >/dev/null 2>&1)
+assert_eq "--test-dir に値が無い場合は exit 1" "1" "$?"
+qcr_stdout="$(cd "$QCR_REPO" && "$TARGET_SCRIPT" --test "rm -rf web" --test-dir web 2>/dev/null)"
+assert_eq "dir を指定しても一覧に無いコマンドは拒否される（#223 の守りは変わらない）" "4" "$?"
+OUT_DIR="$(cd "$QCR_REPO" && "$TARGET_SCRIPT" --lint "" --lint-dir "../outside" --test "vitest" 2>/dev/null)"
+assert_eq "コマンドの無いゲートの dir は使わない（検査もしない）" "0" "$?"
+
+# =============================================================================
 echo "=== test: skip 契約が仕様・呼び出し側ドキュメントへ伝播しているか（Issue #192） ==="
 # =============================================================================
 # runner が返す "skip" は、最終的に LLM（スキル・サブエージェント）が解釈して初めて

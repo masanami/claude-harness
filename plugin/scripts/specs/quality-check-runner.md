@@ -1,6 +1,6 @@
 # quality-check-runner.sh の出力仕様（正本）
 
-`scripts/quality-check-runner.sh [--auto-fix CMD]... [--lint CMD] [--typecheck CMD] [--test CMD]` の stdout JSON。呼び出し側スキル（`/quality-check`）はこの仕様を参照し、フィールド定義を複製しない。
+`scripts/quality-check-runner.sh [--auto-fix CMD]... [--lint CMD [--lint-dir DIR]] [--typecheck CMD [--typecheck-dir DIR]] [--test CMD [--test-dir DIR]]` の stdout JSON。呼び出し側スキル（`/quality-check`）はこの仕様を参照し、フィールド定義を複製しない。
 
 コマンド特定（どのコマンドが lint/型チェック/テスト/auto-fix に当たるか）はプロジェクトごとに意味理解が必要なため呼び出し側（LLM）の責務。このスクリプトは特定済みのコマンド文字列を受け取り、実行して exit code で判定するだけで、コマンドの意味は解釈しない。各フラグは対応するコマンドが特定できなかった場合は省略してよい（`--auto-fix` は0回以上、`--lint`/`--typecheck`/`--test` は0または1回）。
 
@@ -15,6 +15,18 @@
 
 > **この検査が保証する範囲**: 保証するのは「**呼び出し側が渡した1つの文字列だけで、事前準備なしに deny 対象コマンドへ到達できないこと**」であって、実行されるツールチェイン全体の安全性ではない。許可コマンドが起動する子プロセス（`npm run` が `package.json` の指示で呼ぶもの、`make` のレシピ等）には Claude の permission 判定が適用されない。また**一覧が照合するのはコマンド名**であり、名前から実体への写像は `PATH`（とシェルの探索順）が行う——`PATH` 上へ実行ファイルを置ける主体は許可名を差し替えられる（検証時に解決した絶対パスを起動時にも使い、相対パスへの解決とシェル関数への解決は拒否するが、**検証後のファイル置換と `PATH` 全体の汚染は防げない**）。詳細は `docs/script-launcher.md`「6. このランチャーを allow することの意味」。
 
+## ゲートを実行するディレクトリ（`--<gate>-dir`。Issue #436）
+
+`--lint-dir` / `--typecheck-dir` / `--test-dir DIR` で、そのゲートを実行するディレクトリを指定できる（各1回まで。省略すると今の作業ディレクトリで実行する＝従来どおり）。モノレポのように検査の入口が下のディレクトリにあるリポジトリで、`cd web && npm test`（シェル構文で拒否される）を書かずに済ませるため。**cd 相当の実行場所の指定だけで、上のコマンドの検査（シェルを介さない・一覧に照らす）は変わらない**。
+
+DIR は次をすべて満たさなければならない（fail-closed。迷ったら拒否する側）。1つでも外れれば、コマンドの拒否と同じく**どのゲートも実行せずに** exit code 4 で止め、理由を stderr に出す:
+
+- リポジトリのルート（`git rev-parse --show-toplevel`）からの相対パス。今の作業ディレクトリからではない。git の作業ツリーの外では指定できない
+- 空でない。絶対パス・`~` で始まるもの・`..` の成分（`../x`・`a/../b`）を含まない。制御文字を含まない
+- 実在するディレクトリで、シンボリックリンクを解決した先がリポジトリのルートの中（ルート自身を含む）にある
+
+実行は、検査で解決した絶対パスへ移ってから行う（検査の後にリンクを差し替えられても、検査した場所で動く）。移れなかった（検査の後に消えた等）ときはそのゲートの `fail` にする。対応するゲートのコマンドが空・省略のときは DIR を使わず、検査もしない。stderr の区切りには `--- <gate> dir: <絶対パス> ---` が足される。
+
 **exit code 4（拒否）は stdout に JSON を出さない**。品質が落ちた（`fail`）のでも未検証（`skip`）でもなく、**呼び出し方が契約に反している**状態であり、呼び出し側はコマンドを書き直して再実行する。理由と書き直し方は stderr に出る。判断の背景は `docs/script-launcher.md`「6. このランチャーを allow することの意味」。
 
 stdout JSON:
@@ -23,9 +35,9 @@ stdout JSON:
   "result": "pass" | "fail" | "skip",
   "auto_fix": { "applied": bool, "summary": "cmd1 → cmd2" },
   "gates": {
-    "lint":      { "status": "pass"|"fail"|"skip", "errors": n|null, "warnings": n|null },
-    "typecheck": { "status": "pass"|"fail"|"skip", "errors": n|null },
-    "test":      { "status": "pass"|"fail"|"skip", "passed": n|null, "failed": n|null, "skipped": n|null }
+    "lint":      { "status": "pass"|"fail"|"skip", "errors": n|null, "warnings": n|null, "dir": "..."|null },
+    "typecheck": { "status": "pass"|"fail"|"skip", "errors": n|null, "dir": "..."|null },
+    "test":      { "status": "pass"|"fail"|"skip", "passed": n|null, "failed": n|null, "skipped": n|null, "dir": "..."|null }
   }
 }
 ```
@@ -35,6 +47,7 @@ stdout JSON:
 | `result` | `"pass"` \| `"fail"` \| `"skip"` | 優先順位 `fail` > `skip` > `pass` で判定する。`gates.*.status` のいずれかが `fail` なら `fail`。`fail` が無く**実行されたゲート（`skip` 以外）が1つも無い**なら `skip`（＝何も検査していない。下記「ゲートが1つも無い場合」）。それ以外（1つ以上実行され `fail` 無し）は `pass`。**既知の3値以外の `status`（判定不能）は `fail` 側へ倒す**（fail-closed） |
 | `gates.*.status` | `"pass"` \| `"fail"` \| `"skip"` | **exit code のみ**で判定（0 → pass、非0 → fail）。対応フラグ未指定なら `skip` |
 | `gates.lint.errors` / `.warnings`、`gates.typecheck.errors`、`gates.test.passed`/`.failed`/`.skipped` | 数値 \| `null` | ツール出力からの best-effort 抽出（ESLintの`X problems (Y errors, Z warnings)`、tscの`Found N errors.`、Jest/Vitest/pytestの`N passed`/`N failed`/`N skipped`等のパターンに対応）。**該当する集計行が複数ある場合は合算する**（下記「件数の集計方針」）。**抽出できない場合は `null`。`status` の判定には使わない** |
+| `gates.*.dir` | string \| `null` | そのゲートを実行したディレクトリとして渡された `--<gate>-dir` の値（ルートからの相対パス、渡されたまま）。指定が無い・ゲートを実行しない（`skip`）ときは `null`（Issue #436） |
 | `auto_fix.applied` | bool | `--auto-fix` が1つ以上指定されたか |
 | `auto_fix.summary` | string | 実行した auto-fix コマンドを検出順に `" → "` 区切りで連結したもの |
 
@@ -66,6 +79,6 @@ npm workspaces・cargo のように**1回の実行で集計行が複数回出力
 - auto-fix → lint → 型チェック → テストの順に実行する。**前段の失敗で後段をスキップしない**（全ゲートの結果を返す）
 - auto-fix コマンドが失敗（非0 exit）しても致命的エラーとはせず、警告を stderr に出して次のコマンドへ進む（機械的に直せる範囲を適用する手続きであり、型エラー・テスト失敗の修正は対象外のため）
 - 各コマンドの生の stdout/stderr（`--- <gate>: <cmd> ---` 区切り）は **stderr に転記**する。コマンドが `PATH` 経由で解決された場合は、その直後に `--- <gate> resolved: <絶対パス> ---` を出す（どの実体が起動されたかを事後に追えるようにするため。シェル組み込み・明示パスの場合は出ない）。件数抽出で丸められる詳細（lintエラー箇所・型エラー内容・失敗テストのスタックトレース等）を、失敗時に呼び出し側が原因分析するために使う
-- 終了コード: `result` が `pass` なら 0、`fail` なら 1、`skip` なら 3。jq 不在は 2、CLI引数不正（未知フラグ・値欠落・`--lint`/`--typecheck`/`--test` の重複指定）は 1、**コマンドの形が契約に反する場合（シェル構文を含む／allowlist に無い実行系）は 4**（いずれも個別メッセージは stderr）。**exit 2（jq不在）の場合は stdout にJSONが出力されない**ため、呼び出し側は exit code を先に確認してから stdout をJSONとしてパースすること（**exit 3 の場合は stdout にJSONが出力される**）
-- `--lint`/`--typecheck`/`--test` はそれぞれ1回のみ指定可（`--auto-fix` は0回以上）。重複指定は無言の上書きを避けるため exit 1 のエラーとする
+- 終了コード: `result` が `pass` なら 0、`fail` なら 1、`skip` なら 3。jq 不在は 2、CLI引数不正（未知フラグ・値欠落・`--lint`/`--typecheck`/`--test`・`--<gate>-dir` の重複指定）は 1、**コマンドの形が契約に反する場合（シェル構文を含む／allowlist に無い実行系）と、実行するディレクトリ（`--<gate>-dir`）が上の規則に反する場合は 4**（いずれも個別メッセージは stderr）。**exit 2（jq不在）の場合は stdout にJSONが出力されない**ため、呼び出し側は exit code を先に確認してから stdout をJSONとしてパースすること（**exit 3 の場合は stdout にJSONが出力される**）
+- `--lint`/`--typecheck`/`--test` と `--lint-dir`/`--typecheck-dir`/`--test-dir` はそれぞれ1回のみ指定可（`--auto-fix` は0回以上。auto-fix に実行するディレクトリの指定は無い）。重複指定は無言の上書きを避けるため exit 1 のエラーとする
 - bash 3.2（macOS既定）の `set -u` 下での空配列展開の互換性に配慮した実装になっている（`${arr[@]+"${arr[@]}"}` イディオム）
