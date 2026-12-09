@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -92,6 +94,9 @@ func Start(p StartParams) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := pinHomeDeclarations(run, p.ScriptsDir, p.Cwd); err != nil {
+		return nil, err
+	}
 	_, err = run.Append(
 		runstate.Event{Type: runstate.EvRunStarted, RunStarted: &runstate.RunStarted{
 			RunID: id,
@@ -122,6 +127,36 @@ func Start(p StartParams) (*Engine, error) {
 		return nil, err
 	}
 	return &Engine{WF: p.WF, Run: run, ScriptsDir: p.ScriptsDir, Cwd: p.Cwd}, nil
+}
+
+// HomeDeclarationsLib は、リポジトリの宣言（.claude-harness/<名前>）の読み方を 1 つにそろえたスクリプト（スクリプトの置き場からの
+// 相対パス。#433）。PR の宛先に宣言が無いときだけ、利用者の home の宣言を読む。
+const HomeDeclarationsLib = "lib/declarations.sh"
+
+// pinHomeDeclarations は run を始めるときに、利用者の home の宣言（quality-gate.json・ci.json・promotion-gate.json）の
+// 在る・無いと sha256 を run ディレクトリの declarations/home.json に控える（#433）。宣言を読む段は home を見るたびに控えと照らし、
+// 違えば止まる（子が run の途中で home の宣言を書き換えてゲートを弱められないように。子が動く前に控える）。
+// 控えは run を始めたディレクトリの origin の URL から置き場を求めるので、git の外・origin の無いディレクトリでも失敗にしない
+// （置き場を null として控える）。スクリプトの置き場に lib/declarations.sh が無い（この仕組みより前のスクリプト）ときは控えない。
+func pinHomeDeclarations(run *runstate.Run, scriptsDir, cwd string) error {
+	if scriptsDir == "" {
+		return nil
+	}
+	lib := filepath.Join(scriptsDir, HomeDeclarationsLib)
+	if _, err := os.Stat(lib); err != nil {
+		return nil
+	}
+	dir, err := filepath.Abs(run.Dir)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command("bash", lib, "snapshot")
+	cmd.Dir = cwd
+	cmd.Env = append(os.Environ(), RunDirEnv+"="+dir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("cannot pin the home declarations (%s snapshot): %v: %s", lib, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // overrideLayers は上書きの層の番号（docs/harness-runtime-overrides.md §3 の表の層）。写しの名前に使う。

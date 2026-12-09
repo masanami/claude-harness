@@ -7,6 +7,8 @@
 #   - 壊れた JSON・知らない値（受け付けない before-merge を含む）・オブジェクトでない・文字列でない -> 警告を 1 つ出して per-push
 #   - 作業ブランチではなく origin/<base> から読む（作業ツリー・HEAD の宣言は使わない）
 #   - origin から base を取れない -> 警告を出して per-push（CI を飛ばす側には倒さない）
+#   - 宛先に無いときだけ利用者の home（<根>/<owner>/<repo>/ci.json）を読む。宛先にあれば宛先が勝つ（#433）
+#   - run の始めに控えた home の宣言と違えば exit 3（per-push にも倒さない）
 #   - 引数の誤りは exit 2
 #
 # 実行方法: bash scripts/tests/test-ci-trigger.sh
@@ -38,6 +40,9 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/test-ci-trigger.XXXXXX")"
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
+# 利用者の home の宣言の置き場を一時ディレクトリへ向ける（本物の ~/.claude-harness を読まない）。
+export HARNESS_HOME_DECLARATIONS_DIR="$WORK/home-decl"
+unset HARNESS_RUN_DIR
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
 ORIGIN="$WORK/origin.git"
 REPO="$WORK/repo"
@@ -78,6 +83,7 @@ echo "=== 宣言が無い・キーが無い -> per-push（警告なし） ==="
   assert_eq "宣言なし: exit 0" "0" "$RC"
   assert_eq "宣言なし: trigger は per-push" "per-push" "$(jq -r '.trigger' <<<"$OUT")"
   assert_eq "宣言なし: declared は false" "false" "$(jq -r '.declared' <<<"$OUT")"
+  assert_eq "宣言なし: source は none" "none" "$(jq -r '.declaration.source' <<<"$OUT")"
   assert_eq "宣言なし: 警告なし" "0" "$(warning_count)"
   assert_eq "宣言なし: 読んだ版の ref" "origin/main" "$(jq -r '.declaration.ref' <<<"$OUT")"
   assert_eq "宣言なし: 読んだ版の commit は origin/main" "$(git -C "$REPO" rev-parse origin/main)" "$(jq -r '.declaration.commit' <<<"$OUT")"
@@ -161,6 +167,50 @@ echo "=== base を取れない -> 警告を出して per-push ==="
   assert_eq "存在しない base: exit 0" "0" "$RC"
   assert_eq "存在しない base: trigger は per-push" "per-push" "$(jq -r '.trigger' <<<"$OUT")"
   assert_eq "存在しない base: 警告は 1 つ" "1" "$(warning_count)"
+}
+
+echo ""
+echo "=== 宛先に無いときだけ home の宣言を読む（#433） ==="
+{
+  git -C "$REPO" checkout -q main
+  set_base_decl "-"
+  # origin の URL を GitHub の形にし（<owner>/<repo> を求める元）、取得は insteadOf で手元の bare へ向ける。
+  git -C "$REPO" config url."$ORIGIN".insteadOf "https://github.com/acme/widget.git"
+  git -C "$REPO" remote set-url origin "https://github.com/acme/widget.git"
+  home_file="$HARNESS_HOME_DECLARATIONS_DIR/acme/widget/ci.json"
+  mkdir -p "$(dirname "$home_file")"
+  printf '%s\n' '{"trigger": "after-merge"}' >"$home_file"
+  run_trigger main
+  assert_eq "home だけ: exit 0" "0" "$RC"
+  assert_eq "home だけ: trigger は after-merge" "after-merge" "$(jq -r '.trigger' <<<"$OUT")"
+  assert_eq "home だけ: source は home" "home" "$(jq -r '.declaration.source' <<<"$OUT")"
+  assert_eq "home だけ: path は home の絶対パス" "$home_file" "$(jq -r '.declaration.path' <<<"$OUT")"
+  want_sha="$(if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi <"$home_file" | cut -d' ' -f1)"
+  assert_eq "home だけ: sha256 は home のファイルの sha256" "$want_sha" "$(jq -r '.declaration.sha256' <<<"$OUT")"
+
+  set_base_decl '{"trigger": "per-push"}'
+  run_trigger main
+  assert_eq "宛先と home の両方: 宛先（per-push）が勝つ" "per-push" "$(jq -r '.trigger' <<<"$OUT")"
+  assert_eq "宛先と home の両方: source は base" "base" "$(jq -r '.declaration.source' <<<"$OUT")"
+  assert_eq "宛先と home の両方: path はリポジトリの中のパス" ".claude-harness/ci.json" "$(jq -r '.declaration.path' <<<"$OUT")"
+  assert_eq "宛先から読んだとき sha256 を足さない（形は source だけ増える）" "false" "$(jq -r '.declaration | has("sha256")' <<<"$OUT")"
+
+  # run の途中で home の宣言を変えると止まる（per-push にも倒さない）。
+  set_base_decl "-"
+  printf '%s\n' '{"trigger": "per-push"}' >"$home_file"
+  export HARNESS_RUN_DIR="$WORK/run"
+  mkdir -p "$HARNESS_RUN_DIR"
+  run_trigger main
+  assert_eq "控えと同じ home の宣言: exit 0" "0" "$RC"
+  assert_eq "控えを run ディレクトリに作る" "true" "$([ -f "$HARNESS_RUN_DIR/declarations/home.json" ] && echo true || echo false)"
+  printf '%s\n' '{"trigger": "after-merge"}' >"$home_file"
+  run_trigger main
+  assert_eq "run の途中で home の宣言を変えた: exit 3" "3" "$RC"
+  assert_eq "run の途中で home の宣言を変えた: stdout は空" "" "$OUT"
+  assert_eq "run の途中で home の宣言を変えた: 理由を stderr に出す" "true" "$(grep -q 'changed during the run' <<<"$ERR" && echo true || echo false)"
+  unset HARNESS_RUN_DIR
+  git -C "$REPO" remote set-url origin "$ORIGIN"
+  rm -rf "$HARNESS_HOME_DECLARATIONS_DIR"
 }
 
 echo ""

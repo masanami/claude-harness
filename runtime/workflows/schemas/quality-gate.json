@@ -9,9 +9,10 @@
     "base": { "type": "string" },
     "declaration": {
       "type": "object",
-      "description": "読んだ宣言。ref と commit は宣言を読んだ base の版。宣言が無ければ sha256 は空文字",
-      "required": ["path", "ref", "commit", "sha256"],
+      "description": "読んだ宣言。ref と commit は宣言を探した base の版。source は読んだ場所（base: 宛先 / home: 宛先に無く利用者の home から〔#433〕/ none: どちらにも無い）。path は base・none ならリポジトリの中のパス、home なら絶対パス。宣言が無ければ sha256 は空文字",
+      "required": ["source", "path", "ref", "commit", "sha256"],
       "properties": {
+        "source": { "type": "string", "enum": ["base", "home", "none"] },
         "path": { "type": "string" },
         "ref": { "type": "string" },
         "commit": { "type": "string" },
